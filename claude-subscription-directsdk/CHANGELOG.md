@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+## [0.5.14] - 2026-12-29
+
+### Changed
+
+- "Native history replay not supported" now says what Claude Code answered instead: its version and path, the turn count, the error text (credentials and addresses masked) and whether a model request was sent. It also says when that Claude Code is too old for the plugin (#1293).
+
+## [0.5.13] - 2026-12-28
+
+### Added
+
+- Plan-limit history, off by default: with `plan_history_days` set, each change in the plan windows Claude Code reports with every request (5-hour and weekly use, resets, status, extra-usage state) is appended to `plugin-data/claude-subscription-directsdk/plan-limits/<UTC day>.jsonl` in the profile's Hermes home. The login is a one-way hash; no message text; nothing is sent anywhere (#868 by @curiouscleo).
+
+### Changed
+
+- Hermes is told the moment Claude starts thinking, so the chat says "Thinking" instead of "Waiting for" until the summary arrives. Anthropic sends that summary only when the thinking is over, seconds later. Needs a Hermes version that reads the new mark; older ones behave as before.
+- The README says what changing the reasoning effort in the middle of a chat costs: the history after the first message is written to the cache once more (#859 by @jogirules).
+
+### Fixed
+
+- With `extra_usage: ask` or `stop`, a plan limit that one Hermes process reaches (gateway, Desktop, CLI or cron) now makes the profile's other processes check again before their next request. Each learned it on its own before, so each could still send a request billed as extra usage (#398).
+
 ## [0.5.12] - 2026-12-27
 
 ### Added

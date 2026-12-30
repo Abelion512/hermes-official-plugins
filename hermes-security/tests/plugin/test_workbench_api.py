@@ -1045,7 +1045,7 @@ def test_scan_list_marks_an_idle_scan_stalled_without_a_live_worker(populated, m
     with service.store._connection() as conn:
         conn.execute("UPDATE events SET created_at='2020-01-01T00:00:00Z' WHERE scan_id=?", (open_sid,))
     rows = {row['scan_id']: row for row in client.get(PREFIX + '/scans').json()['items']}
-    assert rows[open_sid]['stall']['why'] == 'Code review has not finished and no worker is running.'
+    assert rows[open_sid]['stall']['why'] == 'Nothing has happened for a while and no worker is running.'
     running = {'status': 'running',
                'dispatched_at': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}
     monkeypatch.setattr(service.store, 'dispatches', lambda scan_id: [running])
@@ -1134,3 +1134,28 @@ def test_bulk_delete_requires_a_stated_count_and_deletes_nothing_when_refused(po
     assert client.get(PREFIX + '/scans/' + sid).status_code == 200
     # A refused request stops nothing: the open scan was not canceled on the way.
     assert client.get(PREFIX + '/scans/' + open_scan).json()['status'] == 'awaiting_analysis'
+
+
+def test_scan_list_does_not_hydrate_stored_scan_records(populated, monkeypatch):
+    module, client, root, sid, fid, secret = populated
+    service = module.get_service()
+    open_sid = client.post(PREFIX + '/scans', json={'path': str(root)}).json()['scanId']
+    settled(module, open_sid)
+    candidate = service._candidates(sid)[0]
+    candidate.update(scanId=open_sid, attemptId='att-open')
+    service.store.record_attempt(open_sid, 'att-open', 'baseline')
+    service.store.upsert_candidates(open_sid, 'att-open', [candidate])
+
+    def full_record_read(*args):
+        raise AssertionError('the list hydrated a full scan record')
+
+    def no_next_step(*args, **kwargs):
+        raise AssertionError('the list rebuilt a packet plan')
+
+    monkeypatch.setattr(service.store, '_scan', full_record_read)
+    monkeypatch.setattr(service, 'next_step', no_next_step)
+    response = client.get(PREFIX + '/scans')
+    assert response.status_code == 200, response.text[:200]
+    items = response.json()['items']
+    assert {row['scan_id'] for row in items} == {sid, open_sid}
+    assert all('dependencies_pending' not in row for row in items)
