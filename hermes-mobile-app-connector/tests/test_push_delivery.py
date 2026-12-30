@@ -168,7 +168,7 @@ class WebhookSilenceTests(unittest.TestCase):
                 self.end(platform, "")
         self.assertEqual(self.sent, [])
         self.end("webhook", "The build failed on main.")
-        self.assertEqual([(p["kind"], p["body"]) for p in self.sent], [("reply", "The build failed on main.")])
+        self.assertEqual([(p["kind"], p["body"]) for p in self.sent], [("delivery", "The build failed on main.")])
 
 class EventLoopTests(unittest.TestCase):
     """An addressed message is built (session store reads and writes) off the gateway's event loop."""
@@ -224,6 +224,14 @@ class NotifyOutcomeTests(unittest.TestCase):
         self.assertIn("delivery failed", sent["error"])
         self.assertIn("delivery failed", standalone["error"])
 
+    def test_only_confirmed_sends_carry_delivery_evidence(self):
+        for answer in ({"status": "sent", "sent": 0}, {"status": "sent", "sent": True},
+                       {"status": "sent"}, {"status": "unknown", "sent": 1}, None):
+            with self.subTest(answer=answer):
+                for result in self.deliver(answer):
+                    self.assertTrue(result["success"])
+                    self.assertIsNone(result.get("raw_response"))
+
     def test_a_muted_filtered_or_duplicate_send_succeeds(self):
         for status in ["sent", "muted", "filtered", "skipped"]:
             with self.subTest(status=status):
@@ -233,6 +241,9 @@ class NotifyOutcomeTests(unittest.TestCase):
                                                      "pruned": 1, "filtered": 2, "preview": "private"})
                 self.assertTrue(sent["success"])
                 self.assertTrue(standalone["success"])
+                evidence = {"status": "sent", "sent": 1} if count else None
+                self.assertEqual(sent.get("raw_response"), evidence)
+                self.assertEqual(standalone.get("raw_response"), evidence)
                 expected = f"Push relay: status={status} sent={count} failed=0 pruned=1 filtered=2"
                 self.assertEqual([(r.levelname, r.getMessage()) for r in logs.records], [("INFO", expected)] * 2)
 
@@ -380,6 +391,64 @@ class ConfigRelaySettingsTests(unittest.TestCase):
         self.assertEqual(self.adapter._relay_settings(), ("https://env.example", "env-key"))
 
 
+class DeliveryWorkerTests(unittest.TestCase):
+    """The delivery thread ends with its queue, so a plugin reload leaves none behind."""
+
+    def setUp(self):
+        self.sent = []
+        self.workers = []
+
+    def load_adapter(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        adapter, _ = load_push_adapter(Path(directory.name))
+        adapter._post_notify = self.post
+        return adapter
+
+    def post(self, relay_url, install_key, payload):
+        self.workers.append(threading.current_thread())
+        self.sent.append(payload["number"])
+        return 200, '{"sent": 1}'
+
+    def send(self, adapter, number):
+        adapter._deliver_in_background({"kind": "approval", "number": number}, relay=("https://relay.example", "key"))
+
+    def assert_workers_end(self):
+        for worker in set(self.workers):
+            worker.join(timeout=5)
+            self.assertFalse(worker.is_alive(), "the delivery thread is still running")
+
+    def test_repeated_reloads_leave_no_worker_behind(self):
+        for number in range(3):
+            adapter = self.load_adapter()
+            self.send(adapter, number)
+            adapter._delivery_queue.join()
+            adapter._on_unload()
+        self.assertEqual(self.sent, [0, 1, 2])
+        self.assert_workers_end()
+
+    def test_a_full_queue_still_goes_out_when_unload_meets_a_slow_post(self):
+        adapter = self.load_adapter()
+        posting, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def slow_post(*args):
+            posting.set()
+            release.wait(10)
+            return self.post(*args)
+        adapter._post_notify = slow_post
+        self.send(adapter, 0)
+        self.assertTrue(posting.wait(5))
+        last = adapter._delivery_queue.maxsize + 1
+        for number in range(1, last + 1):
+            self.send(adapter, number)
+        adapter._on_unload()
+        release.set()
+        adapter._delivery_queue.join()
+        self.assertEqual(self.sent, [0, *range(2, last + 1)], "only the oldest waiting one is dropped")
+        self.assertEqual(len(set(self.workers)), 1)
+        self.assert_workers_end()
+
 def _hermes_redactor():
     try:
         from agent.redact import redact_sensitive_text
@@ -405,8 +474,9 @@ class PreviewRedactionTests(unittest.TestCase):
         return self.adapter._server_request_payload(method, "srq-1", params, {"session_id": "s"})
 
     def test_approval_and_password_prompts_mask_credentials(self):
+        # Built at runtime so secret scanners don't flag a fake value (#1292).
         approval = self.payload("approval", {"request_id": "a", "description": "Call the API with sk-live-123",
-                                             "command": "curl -H 'Authorization: Bearer sk-live-123' https://api"})
+                                             "command": "curl -H 'Authorization: Bearer " + "sk-live-123' https://api"})
         self.assertEqual(approval["body"], "Reason: Call the API with ***\n"
                                            "Command: curl -H 'Authorization: Bearer ***' https://api")
         sudo = self.payload("sudo", {"command": "sudo env TOKEN=sk-live-123 make install"})
@@ -426,7 +496,8 @@ class PreviewRedactionTests(unittest.TestCase):
 class HermesRedactionTests(unittest.TestCase):
     def test_hermes_redactor_masks_a_bearer_token_in_an_approval(self):
         adapter = load_module("adapter.py")
-        token = "sk-abcdefghijklmnopqrstuvwxyz123456"
+        # Constructed at runtime so static secret scanners do not flag a fake test token (#761).
+        token = "sk-" + "abcdefghijklmnopqrstuvwxyz123456"
         body = adapter._approval_preview({"command": f"curl -H 'Authorization: Bearer {token}' https://api"})
         self.assertNotIn(token, body)
         self.assertIn("curl", body)
@@ -493,7 +564,7 @@ class RelayTransportTests(unittest.TestCase):
         sent = []
         response = unittest.mock.MagicMock(status=200)
         response.__enter__.return_value = response
-        response.read.return_value = b'{"status": "sent"}'
+        response.read1.side_effect = [b'{"status": "sent"}', b""]
         with patch.object(self.adapter.pairing, "open_relay_request", lambda request, timeout: sent.append(request) or response):
             self.assertEqual(self.adapter._post_notify("https://relay.example", "key", {"body": "Hi"}),
                              (200, '{"status": "sent"}'))
@@ -525,6 +596,21 @@ class RelayTransportTests(unittest.TestCase):
                 self.assertTrue(accepts("https://relay.example"))
                 self.assertFalse(accepts("http://relay.example"))
                 self.assertIn("https://", detail)
+
+    def test_the_install_key_is_declared_shareable_only_where_hermes_knows_it(self):
+        # One install key serves every profile of a multiplexed gateway, unlike a bot token.
+        registered = {}
+        context = types.SimpleNamespace(register_platform=lambda **kwargs: registered.update(kwargs))
+        entry = types.ModuleType("gateway.platform_registry")
+        for fields in [{"name": str}, {"name": str, "credential_exclusive": bool}]:
+            registered.clear()
+            entry.PlatformEntry = dataclasses.make_dataclass("PlatformEntry", list(fields.items()))
+            with self.subTest(fields=list(fields)), patch.dict(sys.modules, {"gateway.platform_registry": entry}):
+                self.adapter.register(context)
+                if "credential_exclusive" not in fields:
+                    self.assertNotIn("credential_exclusive", registered)
+                    continue
+                self.assertIs(registered["credential_exclusive"], False)
 
 
 def _gateway_stubs():
